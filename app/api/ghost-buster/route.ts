@@ -21,7 +21,7 @@ const Week1DataSchema = z.object({
     bullseye_list: z.array(z.object({
         category: z.string().describe("Category of the hook (e.g. 'Company News', 'Leadership')."),
         talking_point: z.string().describe("The specific hook/script to say."),
-        wiift: z.string().describe("Data Centric Pitch-driven hidden gap/value prop for this specific point."),
+        wiift: z.string().describe("WIIFT (What's In It For Them) - The direct benefit or value proposition for the prospect."),
         evidence: z.string().describe("Proof snippet."),
         relevance: z.string().describe("High, Medium, or Low") // Relaxed from z.enum to prevent crashes
     })).describe("List of potential talking points found in the data."),
@@ -51,47 +51,87 @@ async function runPublicSearchRecon(linkedinUrl: string): Promise<string> {
     const { chromium } = await import('playwright');
     let browser: any = null;
     try {
-        console.log(`[Recon] Launching Public Search Recon for: ${linkedinUrl}`);
+        console.log(`[Recon] Launching Relentless Public Search for: ${linkedinUrl}`);
         browser = await chromium.launch({ headless: true });
         const context = await browser.newContext({
-            // Stealth Mode: Use modern User-Agent to avoid search engine blocking
             userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
-            viewport: { width: 1920, height: 1080 },
-            locale: 'en-US',
-            extraHTTPHeaders: {
-                'Accept-Language': 'en-US,en;q=0.9',
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8'
-            }
+            viewport: { width: 1920, height: 1080 }
         });
         const page = await context.newPage();
 
-        // Search for the specific URL to get the indexed snippet (Title + Description)
-        const query = `site:linkedin.com/in/ "${linkedinUrl}"`;
-        await page.goto(`https://duckduckgo.com/?q=${encodeURIComponent(query)}&t=h_&ia=web`, { waitUntil: 'domcontentloaded', timeout: 25000 });
+        // STRATEGY: "Relentless" Retry Loop
+        // 1. Exact URL Site Search
+        // 2. Slug + "LinkedIn"
+        // 3. Name (derived from slug) + "LinkedIn"
 
-        // Extract the first result (which should be the profile)
-        const result = await page.evaluate(() => {
-            const item = document.querySelector('.result__body');
-            if (!item) return null;
+        const cleanUrl = linkedinUrl.endsWith('/') ? linkedinUrl.slice(0, -1) : linkedinUrl;
+        const slug = cleanUrl.split('/').pop() || "";
+        const nameGuess = slug.replace(/-/g, ' ');
 
-            const title = item.querySelector('.result__title')?.textContent?.trim() || 'Unknown Title';
-            const snippet = item.querySelector('.result__snippet')?.textContent?.trim() || 'No public snippet available.';
+        const queries = [
+            `site:linkedin.com/in/ "${slug}"`, // Targeted Site Search
+            `${nameGuess} linkedin`,           // Broad Keyword Search
+            `${slug} linkedin profile`         // Slug specific
+        ];
 
-            return `--- PUBLIC PROFILE RECON ---\nHeadline: ${title}\nPublic Snippet: ${snippet}\n(Source: Public Search Index)\n`;
-        });
+        let bestResult = null;
+
+        for (const query of queries) {
+            console.log(`[Recon] Trying Query: ${query}`);
+            try {
+                // SWITCH TO DUCKDUCKGO LITE (HTML ONLY) - Reducing Bot Detection
+                await page.goto(`https://duckduckgo.com/html/?q=${encodeURIComponent(query)}`, { waitUntil: 'domcontentloaded', timeout: 15000 });
+
+                // Allow a moment for the server to process (anti-spam measure)
+                await page.waitForTimeout(1000);
+
+                const result = await page.evaluate(() => {
+                    const text = document.body.innerText;
+                    if (text.includes("If you are human") || text.includes("captcha")) {
+                        return `BLOCKED: CAPTCHA (DDG Lite)`;
+                    }
+
+                    // DDG Lite Selectors
+                    const results = Array.from(document.querySelectorAll('.result'));
+
+                    for (const res of results) {
+                        try {
+                            const a = res.querySelector('a.result__a');
+                            if (a) {
+                                const href = (a as any).href;
+                                if (href && href.includes('linkedin.com/in/') && !href.includes('/dir/')) {
+                                    const title = (a as HTMLElement).innerText.trim();
+                                    const snippet = (res.querySelector('.result__snippet') as HTMLElement)?.innerText.trim() || 'No snippet';
+                                    return `Headline: ${title}\nLink: ${href}\nPublic Snippet: ${snippet}\n`;
+                                }
+                            }
+                        } catch (err) { continue; }
+                    }
+                    return null;
+                });
+
+                if (result) {
+                    console.log(`[Recon] Success with query: ${query}`);
+                    bestResult = result;
+                    break; // Stop if we found it
+                }
+            } catch (e) {
+                console.warn(`[Recon] Query failed: ${query}`);
+            }
+        }
 
         await browser.close();
 
-        if (result) {
-            return `--- SOURCE: PUBLIC SEARCH RECON (${linkedinUrl}) ---\n${result}\n`;
+        if (bestResult) {
+            return `--- SOURCE: PUBLIC SEARCH RECON (RELENTLESS MODE) ---\n${bestResult}\n(derived from: ${linkedinUrl})\n`;
         } else {
-            return `--- SOURCE: PUBLIC SEARCH RECON (No public index found) ---\n`;
+            return `--- SOURCE: PUBLIC SEARCH RECON (Failed all attempts for ${slug}) ---\n`;
         }
 
     } catch (error: any) {
         if (browser) await browser.close();
-        console.warn(`[Recon] Failed: ${error.message}`);
-        return `--- SOURCE: PUBLIC SEARCH RECON (FAILED: ${error.message}) ---\n`;
+        console.warn(`[Recon] Critical Failure: ${error.message}`);
+        return `--- SOURCE: PUBLIC SEARCH RECON (CRITICAL FAIL) ---\n`;
     }
 }
 
@@ -344,9 +384,16 @@ export async function POST(req: NextRequest) {
         if (linkedinUrl) tasks.push(fetchProfileData(linkedinUrl)); // SMART ADAPTER (Vendor -> Recon Fallback)
 
         // ADD INTEL SEARCH (PARALLEL: Company & Prospect)
-        tasks.push(runIntelSearch(`${companyName} company financial news acquisitions competitors fiscal year`));
+        // STRATEGY: Cast a wider net to avoid "Data Void".
+        if (companyName !== 'the target company') {
+            tasks.push(runIntelSearch(`${companyName} strategic goals ${new Date().getFullYear()}`));
+            tasks.push(runIntelSearch(`${companyName} challenges and risks market`));
+            tasks.push(runIntelSearch(`${companyName} press release latest`));
+        }
+
         if (prospectName !== 'the prospect') {
-            tasks.push(runIntelSearch(`${prospectName} ${companyName} interview podcast profile`));
+            tasks.push(runIntelSearch(`${prospectName} ${companyName} interview podcast`));
+            tasks.push(runIntelSearch(`${prospectName} opinions thoughts article`));
         }
 
         const results = await Promise.all(tasks);
@@ -371,88 +418,92 @@ export async function POST(req: NextRequest) {
             // Default: CLOSING / NEGOTIATION
             promptMission = `MISSION: Analyze this CLOSING/SCHEDULING sequence using the "C.A.L.M." Taxonomy to predict Attendance.`;
             promptRubric = `
-            [A] Specificity Index (40% Weight)
-            - HIGH (+): "Tuesday at 2 PM EST works." (Explicit Anchors)
-            - LOW (-): "Send me an invite for sometime next week." (Vague)
 
-            [B] Hedge Word Detection (30% Weight)
-            - PENALTY (-): "Try to", "Hopefully", "Might apply", "Should work", "If nothing comes up".
-            - LOGIC: >2 Hedge words = "Soft Commit" Alert.
+            CALCULATION PROTOCOL(START AT 0, ADD POINTS):
 
-            [C] Calendar Verification Event (20% Weight) (CRITICAL)
-            - BONUS (+25): Prospect physically checks schedule ("Hang on, opening Outlook...", "Let me check phone").
-            - This is the #1 predictor of a show-up.
+            [C] Calendar Compliance(Max 40pts)
+                - VERBAL CONFIRMATION("I sent the invite", "Accepting now"): +20 pts
+                    - SPECIFIC ANCHORS("Tuesday at 2pm"): +20 pts
+                        - NO ANCHORS / VAGUE: +0 pts
 
-            [D] Reciprocity (10% Weight)
-            - BONUS (+): Prospect asks questions ("Will you send a Zoom link?", "Who is joining?"). 
-            - Active participation = Active Intent.
-             `;
+                        [A] Activity Variance(Engagement)(Max 20pts)
+                            - DIGITAL HOMEWORK EVIDENCE("I saw your pricing", "Read the case study"): +20 pts
+                                - PASSIVE / NO QUESTIONS: +0 pts
+
+                                [L] Latency(Verbal Hedges)(Max 30pts)
+                                    - 0 HEDGES(Immediate / Direct answers): +30 pts(Low Latency)
+                                        - 1 HEDGE("Try", "Hopefully"): +15 pts
+                                            - 2 + HEDGES / HESITATION: +0 pts(High Latency)
+
+                                            [M] Micro - Commitments(Verification)(Max 10pts)
+                                                - STAKEHOLDER ADD("I'll bring my VP"): +10 pts
+                                                    - LOGISTICAL CONFIRMATION("Zoom link received"): +5 pts
+                                                        - NONE: +0 pts
+
+            FINAL SCORE = C + A + L + M.Outputs must match this sum exactly.
+            `;
         }
 
 
         // 2. RUN GEMINI FORENSIC AUDITOR (With Retry & Fallback)
         const prompt = `
-            ROLE: You are an expert Behavioral Psychologist and Sales Analyst (Ghostbuster Engine).
+            ROLE: You are an expert Behavioral Psychologist and Sales Analyst(Ghostbuster Engine).
 
             INPUT DATA:
-            1. WEB EVIDENCE (Deep Crawl + Public Search Snippets):
+            1. WEB EVIDENCE(Deep Crawl + Public Search Snippets):
             """${webData}"""
 
-            2. TRANSCRIPT (Closing Sequence Focus):
+            2. TRANSCRIPT(Closing Sequence Focus):
             """${transcript}"""
 
             ${promptMission}
 
             =============================================================
-            TASK 1: THE SCORING ALGORITHM (0-100 Score)
-            =============================================================
+            TASK 1: THE SCORING ALGORITHM(0 - 100 Score)
+                =============================================================
             Analyze the transcript against these Vectors:
 
             ${promptRubric}
 
-            OUTPUT RULES FOR C.A.L.M./AUDIT:
-            - Calculate 'prediction_score' (0-100) based on these weights.
-            - Determine 'calm_risk_level' (High: <50, Medium: 50-79, Low: 80+).
-            - 'key_indicator': Quote the EXACT phrase that swung the score (e.g. "Calendar Verification detected: 'Hold on, let me check.'").
-            - 'coach_advice': One specific sentence on how to fix/lock it.
+            OUTPUT RULES FOR C.A.L.M./ AUDIT:
+            - Calculate 'prediction_score'(0 - 100) based on these weights.
+            - Determine 'calm_risk_level'(High: <50, Medium: 50 - 79, Low: 80 +).
+            - 'key_indicator': Quote the EXACT phrase that swung the score(e.g. "Calendar Verification detected: 'Hold on, let me check.'").
+            - 'coach_advice': One specific sentence on how to fix / lock it.
 
             =============================================================
-            TASK 2: BULLSEYE TALKING POINTS (Web Evidence)
-            =============================================================
+            TASK 2: BULLSEYE TALKING POINTS(Web Evidence)
+                =============================================================
             - Scan WEB EVIDENCE for conversation starters.
-            - **CRITICAL**: You can ONLY generate a talking point if you find EXPLICIT evidence in the text.
-            - **MANDATORY**: Prioritize **PERSONAL RAPPORT** data from LinkedIn (Hobbies, Volunteering, Schools, Sports).
-            - **ERROR HANDLING**: If source says "FAILED" or "Missing API Key", generate a "System Alert" item.
-            - **FALLBACK**: If absolutely NO talking points can be generated, generate a single "Data Void" item explaining the lack of data.
-            - **FORMAT**: Concise One-Liners.
+            - ** PRIORITY 1 **: PERSONAL RAPPORT(Hobbies, Schools, Shared Connections).
+            - ** PRIORITY 2 **: COMPANY INITIATIVES(New Product, Expansion, Stock price).
+            - ** PRIORITY 3 **: INDUSTRY TRENDS(If local data is thin, infer based on sector).
+            
+            - ** CRITICAL OVERRIDE **: DO NOT RETURN "DATA VOID". 
+            - If personal details are missing, you MUST generate a "Strategic Company Hook" based on the company's general business context found in the evidence.
+                - Example: "I see [Company] is navigating [Cluster of keywords found in text]..."
 
-            High-Value Signals to Hunt:
-               - **Personal Interest/Rapport**: "Volunteer at Dog Shelter", "Marathon Runner", "Went to UT Austin". (Source: LinkedIn)
-               - **Prospect title change**: Did they recently change roles? (Source: LinkedIn)
-               - **Tenure Milestones**: "Just hit 5 years at [Company]" (Source: LinkedIn)
-               - **Relevant company news**: Acquisitions, awards, expansion?
-
-            OUTPUT FORMAT (JSON):
+            OUTPUT FORMAT(JSON):
             {
                 "prediction_score": 85,
-                "calm_risk_level": "Low",
-                "key_indicator": "Detected Calendar Verification: 'Let me pull up my calendar.'",
-                "coach_advice": "Great lock-in. Send invite immediately to match their active intent.",
-                "bullseye_list": [ 
-                    {
-                        "category": "Rapport Builder",
-                        "talking_point": "Saw you volunteer at the Austin Dog Shelter—love that.",
-                        "wiift": "Builds personal connection.",
-                        "evidence": "Source: 'Volunteer at Austin Pets Alive...'",
-                        "relevance": "High"
-                    }
-                ],
-                "core_business": "...",
-                "financial_tells": [...],
-                "competitor_context": [...],
-                "pain_points": {...}
+                    "calm_risk_level": "Low",
+                        "key_indicator": "Detected Calendar Verification: 'Let me pull up my calendar.'",
+                            "coach_advice": "Great lock-in. Send invite immediately to match their active intent.",
+                                "bullseye_list": [
+                                    {
+                                        "category": "Rapport Builder",
+                                        "talking_point": "Saw you volunteer at the Austin Dog Shelter—love that.",
+                                        "wiift": "Shows we care about their personal interests (WIIFT: Connection).",
+                                        "evidence": "Source: 'Volunteer at Austin Pets Alive...'",
+                                        "relevance": "High"
+                                    }
+                                ],
+                                    "core_business": "...",
+                                        "financial_tells": [...],
+                                            "competitor_context": [...],
+                                                "pain_points": {... }
             }
-        `;
+            `;
 
         const generateWithRetry = async (promptText: string, retries = 3): Promise<any> => {
             // User mandated gemini-2.5-flash ONLY. Removed fallback to 1.5-flash.
@@ -499,6 +550,20 @@ export async function POST(req: NextRequest) {
         };
 
         const data = await generateWithRetry(prompt);
+
+        // --- SYSTEMS ENGINEERING: HEURISTIC DATA NORMALIZATION ---
+        // Constraint: LLM sometimes returns a single string instead of an array.
+        // Solution: Force-cast to array before validation to prevent Zod crashes.
+        if (data.competitor_context && typeof data.competitor_context === 'string') {
+            data.competitor_context = [data.competitor_context];
+        }
+        if (data.financial_tells && typeof data.financial_tells === 'string') {
+            data.financial_tells = [data.financial_tells];
+        }
+        if (data.pain_points && typeof data.pain_points === 'string') {
+            // If LLM returns a single string summary, map it to a generic 'ar' pain or default structure
+            data.pain_points = { ar: data.pain_points, ap: "N/A", integration: "N/A" };
+        }
 
         // 3. PHASE 3: STRICT OUTPUT VALIDATION (Zod)
         const validated = Week1DataSchema.parse(data);
